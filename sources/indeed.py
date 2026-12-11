@@ -73,12 +73,12 @@ class Tools:
             description="HTTP timeout for the FlareSolverr request (seconds). FlareSolverr launches a browser, so this must be generous.",
         )
         MAX_TIMEOUT_MS: int = Field(
-            default=60000,
-            description="Max time for FlareSolverr to solve the Cloudflare challenge (milliseconds)",
+            default=90000,
+            description="Max time for FlareSolverr to solve the Cloudflare challenge (milliseconds). Indeed's interstitial needs headroom; 60000 was too tight and caused 'Error solving the challenge. Timeout' on detail pages.",
         )
         WAIT_SECONDS: int = Field(
-            default=3,
-            description="Extra seconds to wait after solving the challenge before capturing HTML",
+            default=0,
+            description="Extra seconds to wait after solving the challenge before capturing HTML. 0 is the FlareSolverr default; a nonzero value measurably increases the chance that Indeed serves a challenge interstitial instead of the page.",
         )
         DISABLE_MEDIA: bool = Field(
             default=True,
@@ -106,7 +106,13 @@ class Tools:
             )
 
     async def _fetch_via_flare(self, client: httpx.AsyncClient, url: str) -> str:
-        """Fetch a URL through FlareSolverr and return the HTML."""
+        """Fetch a URL through FlareSolverr and return the HTML.
+
+        Retry once on failure: Indeed intermittently serves a Cloudflare
+        challenge interstitial to FlareSolverr's headless browser, which then
+        fails with 'Error solving the challenge. Timeout'. A plain retry
+        (same payload) usually gets through on the second attempt.
+        """
         fs_url = self.valves.FLARESOLVERR_URL.rstrip("/") + "/v1"
         payload = {
             "cmd": "request.get",
@@ -115,21 +121,27 @@ class Tools:
             "disableMedia": self.valves.DISABLE_MEDIA,
             "waitInSeconds": self.valves.WAIT_SECONDS,
         }
-        resp = await client.post(fs_url, json=payload)
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get("status") != "ok":
-            raise ValueError(
-                f"FlareSolverr error: {data.get('message', 'unknown')}"
-            )
-        solution = data.get("solution", {})
-        html = solution.get("response", "") or solution.get("html", "")
-        if not html or len(html) < 500:
-            raise ValueError(
-                f"FlareSolverr returned no usable HTML (got {len(html)} bytes). "
-                f"The site may have changed its protection."
-            )
-        return html
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = await client.post(fs_url, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get("status") != "ok":
+                    raise ValueError(
+                        f"FlareSolverr error: {data.get('message', 'unknown')}"
+                    )
+                solution = data.get("solution", {})
+                html = solution.get("response", "") or solution.get("html", "")
+                if not html or len(html) < 500:
+                    raise ValueError(
+                        f"FlareSolverr returned no usable HTML (got {len(html)} bytes). "
+                        f"The site may have changed its protection."
+                    )
+                return html
+            except Exception as e:  # noqa: BLE001 - retry any failure once
+                last_error = e
+        raise last_error if last_error else RuntimeError("FlareSolverr fetch failed")
 
     async def _fetch_description(self, jk: str) -> str:
         """Fetch just the description text for one Indeed job (via FlareSolverr)."""
