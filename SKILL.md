@@ -6,35 +6,66 @@ description: Search German job postings across Arbeitsagentur, Arbeitnow, and In
 # Job Search (Germany)
 
 Search German job postings across three sources — **Arbeitsagentur**, **Arbeitnow**,
-and **Indeed.de** — using a single unified CLI. Use this skill when the user asks
-to find jobs, search the German job market, or look up a specific job listing in Germany.
+and **Indeed.de** — through a single self-contained CLI. Use this skill when the
+user asks to find jobs, search the German job market, or look up a specific job
+listing in Germany. Every result carries a 3-sentence role abstract by default.
 
-## When to use
+## When to Use
 
 - The user asks to "find jobs", "search for C++ positions", "look up a job", etc.
 - The user references a job ID (`refnr`, `slug`, or `jk`) from a previous search.
 - The user wants to compare jobs across sources.
 
-## How it works
+## Prerequisites
 
-Run the CLI via `run_command`. It prints clean markdown to stdout.
+- Python 3 with the dependencies in `requirements.txt` installed:
+  ```bash
+  pip install -r requirements.txt
+  ```
+  (packages: `httpx`, `beautifulsoup4`, `pydantic`).
+- For the **Indeed** source only: a running **FlareSolverr** instance (default
+  `http://192.168.0.3:8191`). If Indeed errors, confirm it is up:
+  ```bash
+  curl -s http://192.168.0.3:8191/
+  ```
+  Override the default with the `FLARESOLVERR_URL` environment variable.
+- No prerequisites for **Arbeitsagentur** and **Arbeitnow** (public REST APIs).
 
-The canonical CLI lives at `/workspace/skills/jobsearch/cli.py` (persistent, in
-`/workspace`). Always invoke it by that absolute path:
+## How to Run
+
+The skill is **self-contained**: `SKILL.md`, `cli.py`, and `sources/` live in the
+same folder. Do not assume any fixed install path — locate the folder at runtime,
+then run `cli.py` from inside it.
+
+1. **Locate the skill folder** — the directory that contains this `SKILL.md` and
+   `cli.py`. Discover it with `run_command`:
+   ```bash
+   find /workspace -maxdepth 4 -type f -name cli.py -path '*jobsearch*' 2>/dev/null | head -n1
+   ```
+   If that returns nothing, broaden the search:
+   ```bash
+   find / -maxdepth 6 -type f -name cli.py -path '*jobsearch*' 2>/dev/null | head -n1
+   ```
+2. **`cd` into that folder**, then invoke the CLI by its bare filename:
+   ```bash
+   python3 cli.py <command> [options]
+   ```
+   Always run shell work through `run_command`.
+
+## Quick Reference
 
 ```bash
-python3 /workspace/skills/jobsearch/cli.py <command> [options]
-```
+# Search all sources
+python3 cli.py search --source all --q "C++ Qt" --location "München" --radius 30 --limit 15
 
-### Search
+# Search one source, skip abstracts for speed
+python3 cli.py search --source arbeitnow --q "Python" --location "Berlin" --no-abstract
 
-```bash
-python3 /workspace/skills/jobsearch/cli.py search \
-  --source all \
-  --q "C++ Qt" \
-  --location "München" \
-  --radius 30 \
-  --limit 15
+# Full details for one job
+python3 cli.py detail --source indeed --id "2fe1b57551ac3e63"
+
+# List sources and the active FlareSolverr URL
+python3 cli.py sources
 ```
 
 | Flag | Meaning |
@@ -42,86 +73,81 @@ python3 /workspace/skills/jobsearch/cli.py search \
 | `--source` | `all` (default), `arbeitsagentur`, `arbeitnow`, or `indeed` |
 | `--q` | Free-text keywords (e.g. `"C++ Qt"`, `"Machine Vision"`, `"Team Lead"`) |
 | `--location` | City or region (e.g. `"München"`, `"Berlin"`) |
-| `--radius` | Search radius in km (applies to arbeitsagentur + indeed) |
+| `--radius` | Search radius in km (arbeitsagentur + indeed) |
 | `--remote` | Only remote / home-office jobs |
 | `--limit` | Max results per source (default 15) |
-| `--no-abstract` | Skip the 3-sentence role abstract per listing (faster; especially important for Indeed where each abstract requires a FlareSolverr browser call) |
+| `--no-abstract` | Skip the 3-sentence role abstract per listing (faster, especially for Indeed) |
 
-By default, each listing includes a **3-sentence abstract** describing the role,
-pulled from the full job description. Set `--no-abstract` to omit it when speed
-matters (e.g. broad exploratory searches).
-
-The output is a markdown list. Each job carries a **source-specific ID**:
+Each job carries a **source-specific ID** you can feed back into `detail`:
 - **arbeitsagentur** → `refnr` (e.g. `10000-1183202339-S`)
 - **arbeitnow** → `slug` (e.g. `senior-software-engineer-...`)
 - **indeed** → `jk` (e.g. `2fe1b57551ac3e63`)
 
-### Detail
+## Procedure
 
-```bash
-python3 /workspace/skills/jobsearch/cli.py detail --source indeed --id "2fe1b57551ac3e63"
-```
+1. **Locate** the skill folder and `cd` into it (see `## How to Run`).
+2. **Search** across all sources (or one) with the user's keywords and location:
+   ```bash
+   python3 cli.py search --source all --q "<keywords>" --location "<city>" --radius 30 --limit 15
+   ```
+   Add `--remote` for remote-only, or `--no-abstract` for a faster exploratory pass.
+3. **Present** the results. The CLI prints a markdown list; each job has a source
+   label, a source-specific ID, and a 3-sentence abstract.
+4. **Fetch details** if the user picks a job:
+   ```bash
+   python3 cli.py detail --source <arbeitsagentur|arbeitnow|indeed> --id "<id>"
+   ```
+5. **Refine** by re-running `search` with adjusted `--q` / `--location` / `--radius`.
 
-Returns the full job description, salary, location, and company.
-
-### Sources
-
-```bash
-python3 /workspace/skills/jobsearch/cli.py sources
-```
-
-## Source notes
+### Source notes
 
 | Source | Backend | Strengths | Limitations |
 |--------|---------|-----------|-------------|
 | **arbeitsagentur** | REST API | ~25k jobs, structured data, salary info | Some jobs only here (public sector, temp agencies) |
-| **arbeitnow** | REST API | Newest-first, ATS-powered, includes descriptions | Smaller pool; `--q` is client-side AND matching (title/tags/company) |
-| **indeed** | FlareSolverr → HTML | Largest volume, broadest coverage | Slower (~5–15s/call), requires FlareSolverr running |
+| **arbeitnow** | REST API | Newest-first, ATS-powered, includes descriptions | Smaller pool; `--q` is client-side AND matching |
+| **indeed** | FlareSolverr → HTML | Largest volume, broadest coverage | Slower (~5–15s/call), requires FlareSolverr |
 
-### FlareSolverr
+Abstracts: **arbeitsagentur** fetches descriptions concurrently (max 5 in
+parallel) via a lightweight endpoint; **arbeitnow** includes them in the search
+response; **indeed** requires a full FlareSolverr browser call each (~5–15 s,
+capped at 3 concurrent). For 10+ Indeed jobs, abstracts can add 30–60 s — use
+`--no-abstract` when speed matters.
 
-The Indeed source requires a running FlareSolverr instance (default `http://192.168.0.3:8191`).
-If Indeed returns an error, check that FlareSolverr is up:
+## Pitfalls
+
+- **Do not hardcode `/workspace/skills/jobsearch/cli.py`.** That path does not
+  exist; the skill is self-contained and its location can vary. Always discover
+  it at runtime and run `cli.py` from inside the folder.
+- **Indeed needs FlareSolverr.** Without a running instance, Indeed calls error
+  out. Check `curl -s http://192.168.0.3:8191/` and the `FLARESOLVERR_URL` value.
+- **Abstracts are slow on Indeed.** Each one is a browser call; use `--no-abstract`
+  for broad searches.
+- **`--q` behaves differently per source.** For arbeitnow it matches title, tags,
+  and client-side; for arbeitsagentur it maps to the `was` field and location to
+  `wo`.
+
+## Verification
+
+Run a quick end-to-end check that the skill is correctly located and the CLI
+works:
 
 ```bash
-curl -s http://192.168.0.3:8191/
+DIR=$(find /workspace -maxdepth 4 -type f -name cli.py -path '*jobsearch*' 2>/dev/null | head -n1)
+cd "$(dirname "$DIR")" && python3 cli.py sources
 ```
 
-### Abstracts (3-sentence summary per listing)
-
-By default every listing carries an `- **Abstract:**` line with a 3-sentence
-summary of the role, so the user can compare positions at a glance without
-fetching each detail page.
-
-- **arbeitsagentur**: the description is fetched concurrently (max 5 in parallel)
-  via the lightweight `/pc/v4/jobdetails/{refnr}` endpoint.
-- **arbeitnow**: the description is already in the search API response, so no
-  extra request is needed.
-- **indeed**: each abstract requires a full FlareSolverr browser call (~5–15 s).
-  Concurrency is capped at 3 to avoid overloading the proxy. For 10+ Indeed
-  jobs this can add 30–60 s. Use `--no-abstract` to skip.
-
-## Workflow for the LLM
-
-1. **Search** across all sources (or one) with the user's keywords and location.
-2. **Present** the results. Each job has a source label, an ID, and a 3-sentence abstract.
-3. If the user picks a job, **fetch details** with `detail --source <src> --id <id>`.
-4. If the user wants to refine, re-run `search` with adjusted `--q` / `--location` / `--radius`.
+`python3 cli.py sources` should list the three sources and the active
+FlareSolverr URL with no import errors. A real search (e.g. a single-source
+`--no-abstract` pass) confirms the full pipeline returns a markdown job list.
 
 ## Files
 
 ```
-/workspace/skills/jobsearch/
-├── SKILL.md                  ← this file
-├── cli.py                    ← unified entry point (invoke by absolute path)
-└── sources/
-    ├── abstract.py           ← shared 3-sentence abstract helper
-    ├── arbeitsagentur.py     ← Bundesagentur für Arbeit parser
-    ├── arbeitnow.py          ← Arbeitnow API parser
-    └── indeed.py             ← Indeed.de via FlareSolverr
+cli.py                    ← unified entry point (run from this folder)
+sources/
+├── abstract.py           ← shared 3-sentence abstract helper
+├── arbeitsagentur.py     ← Bundesagentur für Arbeit parser
+├── arbeitnow.py          ← Arbeitnow API parser
+└── indeed.py             ← Indeed.de via FlareSolverr
+requirements.txt          ← Python dependencies
 ```
-
-## Dependencies
-
-- `httpx`, `beautifulsoup4`, `pydantic` (Python)
-- A running FlareSolverr instance (only for the Indeed source)
