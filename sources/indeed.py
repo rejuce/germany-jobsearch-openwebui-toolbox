@@ -1,7 +1,7 @@
 """
 title: Indeed DE Job Search
 author: you
-version: 1.1.0
+version: 1.2.0
 license: MIT
 description: Search German job postings on Indeed.de (Cloudflare-protected) via a FlareSolverr proxy and fetch full job details. Requires a running FlareSolverr instance.
 requirements: httpx, beautifulsoup4
@@ -10,6 +10,7 @@ requirements: httpx, beautifulsoup4
 import asyncio
 import html as html_mod
 import os
+import random
 import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -58,6 +59,27 @@ def _fmt_salary(raw: str) -> str:
     return raw.strip()
 
 
+# Indeed bot-detection wall (since ~2026-12-19): anonymous /viewjob requests
+# are intermittently redirected to Indeed's sign-in / interstitial pages.
+# FlareSolverr reports these as a SUCCESS (HTTP 200, "Challenge not detected"),
+# so they must be detected explicitly and retried. The wall is probabilistic
+# per request (measured pass rate roughly 20-50%), and bursts raise the rate.
+# The final URL lands on secure.indeed.com/auth?...from=bot-detection-anonymous-...
+# (title "Sign In | Indeed Accounts") or an interstitial (title "Authenticating...").
+_SIGNIN_HOST_MARKERS = ("secure.indeed.com/auth", "accounts.indeed.com")
+_WALL_TITLE_RE = re.compile(
+    r"<title[^>]*>\s*(?:Sign In\s*\|\s*Indeed Accounts|Authenticating)", re.I
+)
+
+
+class IndeedWallError(RuntimeError):
+    """Raised when Indeed serves its anonymous bot-detection wall.
+
+    Distinguished from generic fetch errors (challenge timeouts, proxy
+    unreachable, ...) so callers can label failures accurately.
+    """
+
+
 class Tools:
     class Valves(BaseModel):
         FLARESOLVERR_URL: str = Field(
@@ -91,7 +113,28 @@ class Tools:
             default=8000, description="Truncate long job descriptions to this many characters"
         )
         MAX_ABSTRACT_CONCURRENCY: int = Field(
-            default=3, description="Max concurrent FlareSolverr detail fetches when building abstracts"
+            default=1,
+            description=(
+                "Max concurrent FlareSolverr detail fetches when building abstracts. "
+                "Keep at 1: Indeed's bot detection rate-limits per request, so bursts of "
+                "detail fetches measurably increase the sign-in wall rate."
+            ),
+        )
+        MAX_FLARE_ATTEMPTS: int = Field(
+            default=6,
+            description=(
+                "Max attempts per FlareSolverr fetch. Covers both challenge timeouts and "
+                "the anonymous sign-in wall. With a ~30% per-attempt pass rate, 6 attempts "
+                "give ~88% success per job."
+            ),
+        )
+        RETRY_BASE_DELAY_SECONDS: float = Field(
+            default=3.0,
+            description="Base delay between FlareSolverr retry attempts (seconds), grown exponentially with jitter",
+        )
+        RETRY_MAX_DELAY_SECONDS: float = Field(
+            default=8.0,
+            description="Upper cap for the delay between FlareSolverr retry attempts (seconds)",
         )
 
     def __init__(self):
@@ -105,13 +148,35 @@ class Tools:
                 {"type": "status", "data": {"description": description, "done": done}}
             )
 
+    @staticmethod
+    def _is_signin_wall(html: str, final_url: str = "") -> bool:
+        """True when the response is Indeed's anonymous bot-detection wall.
+
+        Since ~2026-12-19 Indeed redirects anonymous /viewjob requests to
+        secure.indeed.com/auth?from=bot-detection-anonymous-... or serves an
+        "Authenticating..." interstitial. FlareSolverr reports this as a
+        successful solve (HTTP 200), so the wall must be detected from the
+        final URL or the page title and treated as a failed attempt instead
+        of being parsed as a job page.
+        """
+        if any(marker in (final_url or "") for marker in _SIGNIN_HOST_MARKERS):
+            return True
+        return bool(_WALL_TITLE_RE.search(html[:20000] or ""))
+
     async def _fetch_via_flare(self, client: httpx.AsyncClient, url: str) -> str:
         """Fetch a URL through FlareSolverr and return the HTML.
 
-        Retry once on failure: Indeed intermittently serves a Cloudflare
-        challenge interstitial to FlareSolverr's headless browser, which then
-        fails with 'Error solving the challenge. Timeout'. A plain retry
-        (same payload) usually gets through on the second attempt.
+        Retries up to MAX_FLARE_ATTEMPTS times with exponential backoff and
+        jitter. Two failure modes are covered:
+
+        1. Cloudflare challenge timeouts ('Error solving the challenge. Timeout')
+           — retrying the same payload usually gets through.
+        2. The anonymous sign-in wall (redirect to secure.indeed.com/auth).
+           This is a probabilistic per-request block, so retries with pauses
+           are the only way through it.
+
+        Raises RuntimeError when all attempts fail; callers surface this as an
+        explicit error instead of parsing a wall/challenge page as a job.
         """
         fs_url = self.valves.FLARESOLVERR_URL.rstrip("/") + "/v1"
         payload = {
@@ -121,8 +186,10 @@ class Tools:
             "disableMedia": self.valves.DISABLE_MEDIA,
             "waitInSeconds": self.valves.WAIT_SECONDS,
         }
+        attempts = max(1, self.valves.MAX_FLARE_ATTEMPTS)
         last_error: Exception | None = None
-        for attempt in range(2):
+        wall_log: List[Exception] = []
+        for attempt in range(1, attempts + 1):
             try:
                 resp = await client.post(fs_url, json=payload)
                 resp.raise_for_status()
@@ -133,25 +200,59 @@ class Tools:
                     )
                 solution = data.get("solution", {})
                 html = solution.get("response", "") or solution.get("html", "")
+                final_url = solution.get("url", "") or ""
+                # Wall check BEFORE the length check: the sign-in / interstitial
+                # pages are small, and must be reported as bot-detection walls.
+                if self._is_signin_wall(html, final_url):
+                    raise IndeedWallError(
+                        "Indeed bot-detection wall (anonymous sign-in / "
+                        "'Authenticating...' interstitial)"
+                    )
                 if not html or len(html) < 500:
                     raise ValueError(
                         f"FlareSolverr returned no usable HTML (got {len(html)} bytes). "
                         f"The site may have changed its protection."
                     )
                 return html
-            except Exception as e:  # noqa: BLE001 - retry any failure once
+            except Exception as e:  # noqa: BLE001 - retry any failure with backoff
                 last_error = e
-        raise last_error if last_error else RuntimeError("FlareSolverr fetch failed")
+                if "bot-detection wall" in str(e):
+                    wall_log.append(e)
+                if attempt < attempts:
+                    delay = min(
+                        self.valves.RETRY_BASE_DELAY_SECONDS * (2 ** (attempt - 1)),
+                        self.valves.RETRY_MAX_DELAY_SECONDS,
+                    )
+                    delay += random.uniform(0, 1.0)
+                    await asyncio.sleep(delay)
+        if last_error is not None:
+            wall_hits = len(wall_log)
+            if wall_hits == attempts:
+                # Every attempt was walled — surface it as a wall error.
+                raise IndeedWallError(
+                    f"Indeed fetch failed after {attempts} attempts "
+                    f"({wall_hits} bot-detection wall hits; last error: {last_error}). "
+                    "This is Indeed's anonymous bot-detection wall; retry later."
+                )
+            raise RuntimeError(
+                f"Indeed fetch failed after {attempts} attempts "
+                f"({wall_hits} bot-detection wall hits; last error: {last_error}). "
+                "Retry later; for Indeed searches, --no-abstract avoids detail fetches."
+            )
+        raise RuntimeError("FlareSolverr fetch failed")
 
     async def _fetch_description(self, jk: str) -> str:
-        """Fetch just the description text for one Indeed job (via FlareSolverr)."""
+        """Fetch just the description text for one Indeed job (via FlareSolverr).
+
+        Returns "" only when the page parses cleanly but carries no
+        description body (e.g. an expired listing). Raises RuntimeError when
+        the fetch itself fails (bot-detection wall, challenge timeout, ...),
+        so abstract failures are surfaced instead of silently dropped.
+        """
         url = f"{self.valves.INDEED_BASE}/viewjob?jk={jk}"
-        try:
-            async with httpx.AsyncClient(timeout=self.valves.TIMEOUT_SECONDS) as client:
-                html = await self._fetch_via_flare(client, url)
-            return self._parse_detail_page(html, jk).get("description", "")
-        except Exception:
-            return ""
+        async with httpx.AsyncClient(timeout=self.valves.TIMEOUT_SECONDS) as client:
+            html = await self._fetch_via_flare(client, url)
+        return self._parse_detail_page(html, jk).get("description", "")
 
     def _parse_search_page(self, html: str) -> List[Dict[str, str]]:
         """Parse an Indeed search results page into a list of job dicts."""
@@ -390,18 +491,26 @@ class Tools:
 
         # Optionally fetch a description per job (via FlareSolverr) for an abstract.
         abstracts: Dict[str, str] = {}
+        blocked: Dict[str, tuple] = {}  # jk -> (failure reason, is_wall)
         if abstract and shown:
-            sem = asyncio.Semaphore(self.valves.MAX_ABSTRACT_CONCURRENCY)
+            sem = asyncio.Semaphore(max(1, self.valves.MAX_ABSTRACT_CONCURRENCY))
 
             async def _abs_one(job):
                 jk = job.get("jk", "")
                 if not jk:
-                    return jk, ""
+                    return jk, "", None, False
                 async with sem:
-                    return jk, await self._fetch_description(jk)
+                    try:
+                        desc = await self._fetch_description(jk)
+                        return jk, desc, None, False
+                    except IndeedWallError as e:  # keep search usable, note the wall
+                        return jk, "", f"{type(e).__name__}: {e}", True
+                    except Exception as e:  # noqa: BLE001 - keep search usable, note the failure
+                        return jk, "", f"{type(e).__name__}: {e}", False
 
-            pairs = await asyncio.gather(*[_abs_one(j) for j in shown])
-            abstracts = dict(pairs)
+            quadruples = await asyncio.gather(*[_abs_one(j) for j in shown])
+            abstracts = {jk: desc for jk, desc, _, _ in quadruples}
+            blocked = {jk: (err, is_wall) for jk, _, err, is_wall in quadruples if err}
 
         lines = [
             f"**{len(jobs)} job(s) on page {page}** (showing {len(shown)}):",
@@ -428,8 +537,27 @@ class Tools:
             ab = make_abstract(abstracts.get(jk, ""))
             if ab:
                 lines.append(f"- **Abstract:** {ab}")
+            elif jk in blocked:
+                reason, is_wall = blocked[jk]
+                if is_wall:
+                    lines.append(
+                        "- **Abstract:** unavailable — Indeed served its anonymous bot-detection "
+                        "wall after all retry attempts. Retry later, or run with --no-abstract."
+                    )
+                else:
+                    lines.append(f"- **Abstract:** unavailable — fetch failed: {reason}")
             lines.append("")
 
+        if blocked:
+            wall_n = sum(1 for _, is_wall in blocked.values() if is_wall)
+            other_n = len(blocked) - wall_n
+            note = f"_Note: {len(blocked)} of {len(shown)} abstract(s) unavailable"
+            if wall_n:
+                note += f" — {wall_n} hit Indeed's anonymous bot-detection wall"
+            if other_n:
+                note += f" — {other_n} failed for other reasons (see per-job notes)"
+            note += " after all retry attempts._"
+            lines.append(note)
         lines.append("Use indeed_job with the `jk` ID for the full description of a single job.")
         return "\n".join(lines)
 

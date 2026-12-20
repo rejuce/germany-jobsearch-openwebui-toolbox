@@ -127,8 +127,18 @@ curl -s -X POST http://192.168.0.3:8191/v1 \
 ```
 
 > **Performance note:** each Indeed abstract requires a full FlareSolverr
-> browser call (~5–15 s). Concurrency is capped at 3, so 10+ Indeed jobs can
-> add 30–60 s. Use `--no-abstract` for fast exploratory searches.
+> browser call (~5–15 s). Abstracts are fetched **one at a time** (Indeed's
+> bot detection rate-limits bursts), so 10+ Indeed jobs can add 1–3 min.
+> Use `--no-abstract` for fast exploratory searches.
+
+> **Bot-detection wall (since ~2026-12-19):** Indeed intermittently redirects
+> anonymous `/viewjob` requests to a sign-in page
+> (`secure.indeed.com/auth?from=bot-detection-anonymous-...`). FlareSolverr
+> reports this as a successful solve (HTTP 200), so the tool detects the wall
+> explicitly (final URL / page title) and retries up to 6 times with
+> exponential backoff and jitter. The wall is probabilistic per request —
+> retrying is the intended recovery, and failed abstracts are reported
+> instead of being silently dropped or parsed as job pages.
 
 ---
 

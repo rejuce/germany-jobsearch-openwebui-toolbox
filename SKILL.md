@@ -110,8 +110,9 @@ Each job carries a **source-specific ID** you can feed back into `detail`:
 Abstracts: **arbeitsagentur** fetches descriptions concurrently (max 5 in
 parallel) via a lightweight endpoint; **arbeitnow** includes them in the search
 response; **indeed** requires a full FlareSolverr browser call each (~5–15 s,
-capped at 3 concurrent). For 10+ Indeed jobs, abstracts can add 30–60 s — use
-`--no-abstract` when speed matters.
+serialized — one at a time, since Indeed's bot detection rate-limits bursts).
+For 10+ Indeed jobs, abstracts can add 1–3 min (plus retry pauses when Indeed
+serves its bot-detection wall) — use `--no-abstract` when speed matters.
 
 ## Pitfalls
 
@@ -122,6 +123,19 @@ capped at 3 concurrent). For 10+ Indeed jobs, abstracts can add 30–60 s — us
   out. Check `curl -s http://192.168.0.3:8191/` and the `FLARESOLVERR_URL` value.
 - **Abstracts are slow on Indeed.** Each one is a browser call; use `--no-abstract`
   for broad searches.
+- **Indeed detail pages can hit the anonymous sign-in wall (since ~2026-12-19).**
+  Indeed intermittently redirects anonymous `/viewjob` requests to
+  `secure.indeed.com/auth?from=bot-detection-anonymous-...`. FlareSolverr
+  reports this as a SUCCESS (HTTP 200, "Challenge not detected"), so the skill
+  detects the wall explicitly (final URL / "Sign In | Indeed Accounts" title)
+  and retries with exponential backoff — up to 6 attempts (MAX_FLARE_ATTEMPTS).
+  A wall hit is probabilistic per request, not a permanent block; abstracts are
+  fetched one at a time because bursts raise the wall rate. If a detail still
+  fails after all attempts, say so explicitly — never present a "Sign In |
+  Indeed Accounts" page as a job listing. `--no-abstract` avoids detail fetches
+  entirely. To check whether the wall has lifted, run
+  `python3 tests/probe_indeed_wall.py` from the skill folder (exit 0 = real
+  pages served again).
 - **`--q` behaves differently per source.** For arbeitnow it matches title, tags,
   and client-side; for arbeitsagentur it maps to the `was` field and location to
   `wo`.
