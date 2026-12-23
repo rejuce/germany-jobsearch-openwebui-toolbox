@@ -1,7 +1,7 @@
 """
 title: Indeed DE Job Search
 author: you
-version: 1.2.0
+version: 1.3.0
 license: MIT
 description: Search German job postings on Indeed.de (Cloudflare-protected) via a FlareSolverr proxy and fetch full job details. Requires a running FlareSolverr instance.
 requirements: httpx, beautifulsoup4
@@ -255,12 +255,23 @@ class Tools:
         return self._parse_detail_page(html, jk).get("description", "")
 
     def _parse_search_page(self, html: str) -> List[Dict[str, str]]:
-        """Parse an Indeed search results page into a list of job dicts."""
+        """Parse an Indeed search results page into a list of job dicts.
+
+        Handles both card layouts Indeed has served:
+        - the classic <div class="job_seen_beacon"> card, and
+        - the newer "mosaic" layout <div class="cardOutline ... result job_<jk>">.
+        Deduplicates by jk so a page carrying both layouts is not double-counted.
+        """
         soup = BeautifulSoup(html, "html.parser")
         jobs: List[Dict[str, str]] = []
+        seen_jk: set = set()
 
-        # Each job card is a <div class="job_seen_beacon">
-        for card in soup.find_all("div", class_="job_seen_beacon"):
+        # Collect candidate cards from both layouts, preferring the mosaic layout.
+        cards = soup.select("div.cardOutline.result") or soup.find_all(
+            "div", class_="job_seen_beacon"
+        )
+
+        for card in cards:
             job: Dict[str, str] = {}
 
             # Job ID (data-jk attribute on the title link)
@@ -309,8 +320,30 @@ class Tools:
                         tags.append(txt)
             job["tags"] = ", ".join(tags[:8])
 
+            # Description snippet embedded in the card itself. Since ~2026-12
+            # Indeed's mosaic search layout ships a short description
+            # (data-testid="belowJobSnippet") on every card, which lets us build
+            # abstracts WITHOUT fetching the /viewjob detail page — that page is
+            # behind an anonymous sign-in wall that FlareSolverr cannot pass.
+            # Extracted as a plain-text string so the caller can run make_abstract.
+            snippet_el = card.find(attrs={"data-testid": "belowJobSnippet"})
+            snippet = ""
+            if snippet_el:
+                parts = [li.get_text(" ", strip=True) for li in snippet_el.find_all("li")]
+                if not parts:
+                    parts = [snippet_el.get_text(" ", strip=True)]
+                snippet = " ".join(p for p in parts if p).strip()
+            job["snippet"] = snippet
+
             job["salary"] = salary
             job["date"] = date_text
+
+            # Dedup by jk (a page may carry both layouts for the same jobs).
+            jk = job.get("jk", "")
+            if jk and jk in seen_jk:
+                continue
+            if jk:
+                seen_jk.add(jk)
 
             jobs.append(job)
 
@@ -444,7 +477,7 @@ class Tools:
         :param radius_km: Search radius in km around the location (e.g. 25, 50, 100).
         :param page: Result page (1-based). Each page has ~15 jobs.
         :param limit: Number of results to show (default 15, max 50).
-        :param abstract: Add a short 3-sentence abstract to each listing. This fetches each job's detail page via FlareSolverr, so it is noticeably slower.
+        :param abstract: Add a short abstract to each listing. Built from the description snippet embedded in the search page (no extra network calls since ~2026-12); cards without a snippet fall back to fetching the detail page via FlareSolverr, which can be slow or blocked.
         :return: Markdown list of matching job postings with `jk` ID for follow-up.
         """
         limit = max(1, min(limit or self.valves.DEFAULT_RESULTS, self.valves.MAX_RESULTS))
@@ -489,28 +522,48 @@ class Tools:
 
         shown = jobs[:limit]
 
-        # Optionally fetch a description per job (via FlareSolverr) for an abstract.
+        # Abstracts: since ~2026-12 Indeed embeds a short description snippet
+        # (data-testid="belowJobSnippet") on every search card, so we can build
+        # abstracts directly from the search page WITHOUT fetching the /viewjob
+        # detail page — that page is behind an anonymous sign-in wall that
+        # FlareSolverr cannot pass. Snippets are used whenever present; the
+        # (now rarely reachable) detail page is only a fallback for cards that
+        # carry no snippet.
         abstracts: Dict[str, str] = {}
         blocked: Dict[str, tuple] = {}  # jk -> (failure reason, is_wall)
         if abstract and shown:
-            sem = asyncio.Semaphore(max(1, self.valves.MAX_ABSTRACT_CONCURRENCY))
-
-            async def _abs_one(job):
+            # 1) snippet-based abstracts (no extra network calls)
+            need_detail: List[Dict[str, str]] = []
+            for job in shown:
                 jk = job.get("jk", "")
-                if not jk:
-                    return jk, "", None, False
-                async with sem:
-                    try:
-                        desc = await self._fetch_description(jk)
-                        return jk, desc, None, False
-                    except IndeedWallError as e:  # keep search usable, note the wall
-                        return jk, "", f"{type(e).__name__}: {e}", True
-                    except Exception as e:  # noqa: BLE001 - keep search usable, note the failure
-                        return jk, "", f"{type(e).__name__}: {e}", False
+                snippet = (job.get("snippet") or "").strip()
+                if jk and snippet:
+                    abstracts[jk] = snippet
+                elif jk:
+                    need_detail.append(job)
 
-            quadruples = await asyncio.gather(*[_abs_one(j) for j in shown])
-            abstracts = {jk: desc for jk, desc, _, _ in quadruples}
-            blocked = {jk: (err, is_wall) for jk, _, err, is_wall in quadruples if err}
+            # 2) fallback: fetch the detail page for cards without a snippet
+            if need_detail:
+                sem = asyncio.Semaphore(max(1, self.valves.MAX_ABSTRACT_CONCURRENCY))
+
+                async def _abs_one(job):
+                    jk = job.get("jk", "")
+                    if not jk:
+                        return jk, "", None, False
+                    async with sem:
+                        try:
+                            desc = await self._fetch_description(jk)
+                            return jk, desc, None, False
+                        except IndeedWallError as e:  # keep search usable, note the wall
+                            return jk, "", f"{type(e).__name__}: {e}", True
+                        except Exception as e:  # noqa: BLE001 - note the failure
+                            return jk, "", f"{type(e).__name__}: {e}", False
+
+                quadruples = await asyncio.gather(*[_abs_one(j) for j in need_detail])
+                for jk, desc, _, _ in quadruples:
+                    if desc:
+                        abstracts[jk] = desc
+                blocked = {jk: (err, is_wall) for jk, _, err, is_wall in quadruples if err}
 
         lines = [
             f"**{len(jobs)} job(s) on page {page}** (showing {len(shown)}):",

@@ -109,10 +109,11 @@ Each job carries a **source-specific ID** you can feed back into `detail`:
 
 Abstracts: **arbeitsagentur** fetches descriptions concurrently (max 5 in
 parallel) via a lightweight endpoint; **arbeitnow** includes them in the search
-response; **indeed** requires a full FlareSolverr browser call each (~5–15 s,
-serialized — one at a time, since Indeed's bot detection rate-limits bursts).
-For 10+ Indeed jobs, abstracts can add 1–3 min (plus retry pauses when Indeed
-serves its bot-detection wall) — use `--no-abstract` when speed matters.
+response; **indeed** builds them from the description snippet embedded in the
+search page (`data-testid="belowJobSnippet"`, present since ~2026-12) — no
+detail-page fetch needed, so abstracts are fast and immune to the bot-detection
+wall. Cards without a snippet fall back to a FlareSolverr detail fetch (slow,
+and may hit the wall). Use `--no-abstract` only to skip snippet parsing.
 
 ## Pitfalls
 
@@ -123,19 +124,20 @@ serves its bot-detection wall) — use `--no-abstract` when speed matters.
   out. Check `curl -s http://192.168.0.3:8191/` and the `FLARESOLVERR_URL` value.
 - **Abstracts are slow on Indeed.** Each one is a browser call; use `--no-abstract`
   for broad searches.
-- **Indeed detail pages can hit the anonymous sign-in wall (since ~2026-12-19).**
-  Indeed intermittently redirects anonymous `/viewjob` requests to
-  `secure.indeed.com/auth?from=bot-detection-anonymous-...`. FlareSolverr
-  reports this as a SUCCESS (HTTP 200, "Challenge not detected"), so the skill
-  detects the wall explicitly (final URL / "Sign In | Indeed Accounts" title)
-  and retries with exponential backoff — up to 6 attempts (MAX_FLARE_ATTEMPTS).
-  A wall hit is probabilistic per request, not a permanent block; abstracts are
-  fetched one at a time because bursts raise the wall rate. If a detail still
-  fails after all attempts, say so explicitly — never present a "Sign In |
-  Indeed Accounts" page as a job listing. `--no-abstract` avoids detail fetches
-  entirely. To check whether the wall has lifted, run
-  `python3 tests/probe_indeed_wall.py` from the skill folder (exit 0 = real
-  pages served again).
+- **Indeed detail pages (`/viewjob`) are walled for anonymous bots (since ~2026-12-19).**
+  Indeed redirects anonymous `/viewjob` requests to
+  `secure.indeed.com/auth?from=bot-detection-anonymous-...` or an "Authenticating..."
+  interstitial. FlareSolverr reports this as a SUCCESS (HTTP 200), so the skill
+  detects the wall explicitly (final URL / page title) and retries with backoff
+  (MAX_FLARE_ATTEMPTS=6). This wall is now **persistent from this IP** (verified
+  across an IP change on 2026-12-23) — it is fingerprint/IP-based, not a solvable
+  challenge, and UA spoofing does not bypass it (Indeed validates crawler UAs via
+  reverse DNS + IP). **Search abstracts no longer depend on it**: they are built
+  from the `belowJobSnippet` embedded in the search page. Only `detail --source
+  indeed` and snippet-less cards still touch `/viewjob`. If a detail fetch fails,
+  say so explicitly — never present a "Sign In | Indeed Accounts" page as a job.
+  To check whether the wall has lifted, run `python3 tests/probe_indeed_wall.py`
+  from the skill folder (exit 0 = real pages served again).
 - **`--q` behaves differently per source.** For arbeitnow it matches title, tags,
   and client-side; for arbeitsagentur it maps to the `was` field and location to
   `wo`.

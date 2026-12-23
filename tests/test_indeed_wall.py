@@ -289,6 +289,89 @@ def test_search_labels_non_wall_failures_correctly():
     print("PASS test_search_labels_non_wall_failures_correctly")
 
 
+MOSAIC_SEARCH_HTML = (
+    "<html><body><div class='mosaic-zone'>"
+    # card WITH snippet (new mosaic layout)
+    "<li><div class='cardOutline tapItem result job_aaaaaaaaaaaaaaaa'>"
+    "<a data-jk='aaaaaaaaaaaaaaaa' href='#'><span id='jobTitle-1'>Embedded C++ Dev</span></a>"
+    "<div data-testid='company-name'>ACME</div>"
+    "<div data-testid='text-location'>München</div>"
+    "<div data-testid='belowJobSnippet'><ul>"
+    "<li>Entwicklung von Embedded-Software in C++.</li>"
+    "<li>Arbeit in einem agilen Team.</li>"
+    "</ul></div>"
+    "</div></li>"
+    # card WITHOUT snippet (must fall back to detail fetch)
+    "<li><div class='cardOutline tapItem result job_bbbbbbbbbbbbbbbb'>"
+    "<a data-jk='bbbbbbbbbbbbbbbb' href='#'><span id='jobTitle-2'>Qt Engineer</span></a>"
+    "<div data-testid='company-name'>Beta</div>"
+    "<div data-testid='text-location'>Berlin</div>"
+    "</div></li>"
+    "</div></body></html>"
+)
+
+
+def test_snippet_based_abstracts_skip_detail_fetch():
+    """Cards with a belowJobSnippet must produce abstracts with NO detail fetch."""
+    t = make_tools(MAX_FLARE_ATTEMPTS=2)
+
+    class SearchClient(FakeFlareClient):
+        async def post(self, url, json=None):
+            self.calls += 1
+            if self.calls == 1:
+                return FakeResponse({
+                    "status": "ok",
+                    "message": "Challenge not detected!",
+                    "solution": {
+                        "url": "https://de.indeed.com/jobs?q=x",
+                        "status": 200,
+                        "response": MOSAIC_SEARCH_HTML + ("<!-- pad -->" * 60),
+                    },
+                })
+            # detail fetch for the snippet-less card -> wall
+            return FakeResponse({
+                "status": "ok",
+                "message": "Challenge not detected!",
+                "solution": {
+                    "url": "https://secure.indeed.com/auth?from=bot-detection-anonymous-z",
+                    "status": 200,
+                    "response": WALL_SIGNIN_HTML,
+                },
+            })
+
+    client = SearchClient([])
+
+    async def _run():
+        import httpx
+        real_cls = httpx.AsyncClient
+
+        class PatchedClient(real_cls):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self._fake = client
+
+            async def post(self, url, json=None):
+                return await self._fake.post(url, json=json)
+
+        httpx.AsyncClient = PatchedClient
+        try:
+            return await t.indeed_search(q="Test", location="München", limit=5, abstract=True)
+        finally:
+            httpx.AsyncClient = real_cls
+
+    out = asyncio.run(_run())
+    # card 1: snippet-based abstract, no wall message
+    assert "### 1. Embedded C++ Dev — ACME" in out, out
+    assert "Embedded-Software in C++" in out, out
+    # card 2: no snippet -> detail fetch attempted -> walled, noted
+    assert "### 2. Qt Engineer — Beta" in out, out
+    assert "served its anonymous bot-detection wall" in out, out
+    # The snippet card made NO detail call; only the snippet-less card did
+    # (MAX_FLARE_ATTEMPTS=2, so the walled fetch retried once: 1 search + 2 detail).
+    assert client.calls == 3, f"expected 3 calls (search + 2 detail retries), got {client.calls}"
+    print("PASS test_snippet_based_abstracts_skip_detail_fetch")
+
+
 if __name__ == "__main__":
     test_wall_detection()
     test_retry_until_real()
@@ -296,4 +379,5 @@ if __name__ == "__main__":
     test_short_html_retried()
     test_search_surfaces_blocked_abstracts()
     test_search_labels_non_wall_failures_correctly()
+    test_snippet_based_abstracts_skip_detail_fetch()
     print("ALL TESTS PASSED")

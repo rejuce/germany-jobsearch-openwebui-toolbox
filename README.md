@@ -126,19 +126,24 @@ curl -s -X POST http://192.168.0.3:8191/v1 \
 # {"status": "ok", "message": "Challenge not detected!", "solution": {...}}
 ```
 
-> **Performance note:** each Indeed abstract requires a full FlareSolverr
-> browser call (~5–15 s). Abstracts are fetched **one at a time** (Indeed's
-> bot detection rate-limits bursts), so 10+ Indeed jobs can add 1–3 min.
-> Use `--no-abstract` for fast exploratory searches.
+> **Performance note:** Indeed abstracts are built from the description snippet
+> embedded in the search page, so they cost **no extra network calls** and are
+> fast. Only cards without a snippet fall back to a FlareSolverr detail fetch
+> (~5–15 s each, serialized). Use `--no-abstract` to skip abstract parsing
+> entirely for the fastest exploratory pass.
 
-> **Bot-detection wall (since ~2026-12-19):** Indeed intermittently redirects
-> anonymous `/viewjob` requests to a sign-in page
+> **Bot-detection wall (since ~2026-12-19):** Indeed redirects anonymous
+> `/viewjob` requests to a sign-in page
 > (`secure.indeed.com/auth?from=bot-detection-anonymous-...`). FlareSolverr
 > reports this as a successful solve (HTTP 200), so the tool detects the wall
 > explicitly (final URL / page title) and retries up to 6 times with
-> exponential backoff and jitter. The wall is probabilistic per request —
-> retrying is the intended recovery, and failed abstracts are reported
-> instead of being silently dropped or parsed as job pages.
+> exponential backoff and jitter. As of 2026-12-23 the wall is persistent from
+> this IP (it survived an IP change); it is fingerprint/IP-based, not a
+> solvable challenge. **Search abstracts no longer depend on it** — they are
+> built from the `belowJobSnippet` description snippet embedded in the search
+> page. Only `detail --source indeed` (and snippet-less cards) still touch
+> `/viewjob`; failed detail fetches are reported instead of being parsed as
+> job pages. Check recovery with `tests/probe_indeed_wall.py` (exit 0 = lifted).
 
 ---
 
